@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Moje Papierowe Pianino</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:#111827;color:#f8fafc;padding:16px}
+main{max-width:900px;margin:auto}
+h1{font-size:1.55rem;margin:4px 0 8px}
+p{line-height:1.45;color:#cbd5e1}
+.panel{background:#1f2937;border:1px solid #374151;border-radius:16px;padding:14px;margin:12px 0}
+button,input{font:inherit}
+button{border:0;border-radius:12px;padding:12px 15px;background:#2563eb;color:white;font-weight:650;margin:4px 4px 4px 0}
+button.secondary{background:#475569}
+button:disabled{opacity:.5}
+video,canvas{width:100%;height:auto;display:block;border-radius:12px;background:#020617}
+.stage{position:relative;overflow:hidden;border-radius:12px;background:#020617}
+canvas{position:absolute;inset:0}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+label{display:block;margin:10px 0 4px;color:#cbd5e1}
+input[type=number]{width:90px;padding:9px;border-radius:8px;border:1px solid #64748b;background:#0f172a;color:white}
+#status{padding:10px;border-radius:10px;background:#0f172a;color:#bfdbfe}
+.small{font-size:.9rem;color:#94a3b8}
+</style>
+</head>
+<body>
+<main>
+<h1>🎹 Moje papierowe pianino</h1>
+<p>Ustaw telefon nad całym pianinem. Program wykrywa czubek palca wskazującego i gra dźwięk, gdy palec znajdzie się nad klawiszem. Obraz z kamery jest analizowany na telefonie.</p>
+<div class="panel">
+  <div class="controls">
+    <button id="start">Włącz kamerę</button>
+    <button id="calibrate" class="secondary" disabled>Ustaw obszar pianina</button>
+    <button id="reset" class="secondary">Reset ustawień</button>
+  </div>
+  <label for="whiteCount">Liczba białych klawiszy na Twoim pianinie</label>
+  <input id="whiteCount" type="number" min="7" max="60" value="28">
+  <p class="small">Jeśli nie wiesz, zostaw 28 na próbę. Później można zmienić tę liczbę.</p>
+  <div id="status">Najpierw naciśnij „Włącz kamerę”.</div>
+</div>
+<div class="panel">
+  <div class="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <p class="small">Po uruchomieniu naciśnij „Ustaw obszar pianina”, a potem dotknij obrazu kolejno przy lewym i prawym końcu klawiszy, na ich dolnej krawędzi. Kamera powinna widzieć całą klawiaturę.</p>
+</div>
+<div class="panel">
+  <b>Jak grać</b>
+  <p>Trzymaj palec wskazujący nad klawiszem. Czarne klawisze są rozpoznawane w górnej części klawiatury, białe w dolnej. Dźwięk uruchamia się po krótkim zatrzymaniu palca.</p>
+  <div class="controls">
+    <button id="sound" class="secondary">Dźwięk: włączony</button>
+    <button id="octaveDown" class="secondary">Niższa oktawa</button>
+    <button id="octaveUp" class="secondary">Wyższa oktawa</button>
+  </div>
+  <div id="note">Czekam na palec…</div>
+</div>
+</main>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const video=document.querySelector('#video'), canvas=document.querySelector('#overlay'), ctx=canvas.getContext('2d');
+const statusEl=document.querySelector('#status'), noteEl=document.querySelector('#note');
+const startBtn=document.querySelector('#start'), calBtn=document.querySelector('#calibrate');
+let hand=null, stream=null, running=false, calibrating=false, points=[], bounds=null, lastNote='', lastPlayed=0, soundOn=true, octaveShift=0, audioCtx=null;
+const say=t=>statusEl.textContent=t;
+function resize(){if(!video.videoWidth)return;canvas.width=video.videoWidth;canvas.height=video.videoHeight}
+function audio(){if(!audioCtx)audioCtx=new (window.AudioContext||window.webkitAudioContext)();if(audioCtx.state==='suspended')audioCtx.resume()}
+function play(freq){if(!soundOn)return;audio();const osc=audioCtx.createOscillator(),gain=audioCtx.createGain();osc.type='triangle';osc.frequency.value=freq;gain.gain.setValueAtTime(.0001,audioCtx.currentTime);gain.gain.exponentialRampToValueAtTime(.22,audioCtx.currentTime+.015);gain.gain.exponentialRampToValueAtTime(.0001,audioCtx.currentTime+.48);osc.connect(gain);gain.connect(audioCtx.destination);osc.start();osc.stop(audioCtx.currentTime+.5)}
+const names=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+function freqFor(midi){return 440*Math.pow(2,(midi-69)/12)}
+function mapKey(x,y){
+ if(!bounds)return null;
+ const n=Math.max(7,Math.min(60,parseInt(document.querySelector('#whiteCount').value)||28));
+ const u=(x-bounds.x0)/(bounds.x1-bounds.x0);
+ const v=(y-bounds.y0)/(bounds.y1-bounds.y0);
+ if(u<0||u>1||v<0||v>1)return null;
+ const w=Math.min(n-1,Math.floor(u*n));
+ // C-major white-key layout; black keys sit between C-D, D-E, F-G, G-A and A-B.
+ const whiteSemis=[0,2,4,5,7,9,11], blackSemis=[1,3,6,8,10];
+ const blackCenters=[];
+ for(let i=0;i<n-1;i++){const within=i%7;if([0,1,3,4,5].includes(within))blackCenters.push({i,center:(i+1)/n,semi:Math.floor(i/7)*12+blackSemis[within]});}
+ if(v<.52){
+   let best=null,dist=Infinity;
+   for(const b of blackCenters){const d=Math.abs(u-b.center);if(d<.34/n&&d<dist){best=b;dist=d}}
+   if(best){const midi=60+best.semi+octaveShift*12;return {midi,name:names[midi%12]+' czarny'};}
+ }
+ const midi=60+Math.floor(w/7)*12+whiteSemis[w%7]+octaveShift*12;
+ return {midi,name:names[midi%12]+' biały'};
+}
+function draw(landmarks){
+ ctx.clearRect(0,0,canvas.width,canvas.height);
+ if(bounds){ctx.strokeStyle='#22c55e';ctx.lineWidth=3;ctx.strokeRect(bounds.x0*canvas.width,bounds.y0*canvas.height,(bounds.x1-bounds.x0)*canvas.width,(bounds.y1-bounds.y0)*canvas.height)}
+ if(points.length){ctx.fillStyle='#facc15';for(const p of points){ctx.beginPath();ctx.arc(p.x*canvas.width,p.y*canvas.height,9,0,Math.PI*2);ctx.fill()}}
+ if(landmarks){const tip=landmarks[8];const x=tip.x,y=tip.y;ctx.fillStyle='#fb7185';ctx.beginPath();ctx.arc(x*canvas.width,y*canvas.height,12,0,Math.PI*2);ctx.fill();ctx.strokeStyle='white';ctx.lineWidth=2;ctx.stroke();
+   if(bounds){const key=mapKey(x,y);if(key){ctx.fillStyle='white';ctx.font='20px system-ui';ctx.fillText(key.name,16,30);const now=performance.now();if(key.name!==lastNote&&now-lastPlayed>180){play(freqFor(key.midi));lastNote=key.name;lastPlayed=now;noteEl.textContent='Grasz: '+key.name;} }else{lastNote='';}}
+ }
+}
+async function loop(){
+ if(!running)return;
+ if(video.readyState>=2&&hand){const result=hand.detectForVideo(video,performance.now());const lm=result.landmarks?.[0];draw(lm);}
+ requestAnimationFrame(loop);
+}
+startBtn.onclick=async()=>{
+ try{
+  say('Uruchamiam kamerę i rozpoznawanie dłoni…');
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720}},audio:false});
+  video.srcObject=stream;await video.play();resize();
+  const vision=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  hand=await HandLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:'GPU'},runningMode:'VIDEO',numHands:1});
+  running=true;calBtn.disabled=false;startBtn.disabled=true;say('Kamera działa! Ustaw obszar pianina.');requestAnimationFrame(loop);
+ }catch(e){say('Nie udało się uruchomić kamery: '+e.message+'. Otwórz stronę przez HTTPS i zezwól na kamerę.');}
+};
+calBtn.onclick=()=>{calibrating=true;points=[];say('Dotknij podglądu: najpierw lewy dolny koniec klawiszy, potem prawy dolny koniec.');};
+canvas.addEventListener('click',e=>{
+ if(!calibrating)return;const r=canvas.getBoundingClientRect();const x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;points.push({x,y});
+ if(points.length===2){bounds={x0:Math.min(points[0].x,points[1].x),x1:Math.max(points[0].x,points[1].x),y0:Math.min(points[0].y,points[1].y),y1:Math.max(points[0].y,points[1].y)};calibrating=false;say('Gotowe! Spróbuj dotknąć klawiszy. Jeśli nuty nie pasują, ustaw obszar ponownie.');}
+});
+document.querySelector('#reset').onclick=()=>{bounds=null;points=[];lastNote='';say('Ustawienia wyczyszczone.');};
+document.querySelector('#sound').onclick=e=>{soundOn=!soundOn;e.target.textContent='Dźwięk: '+(soundOn?'włączony':'wyłączony');if(soundOn)audio()};
+document.querySelector('#octaveDown').onclick=()=>octaveShift--;
+document.querySelector('#octaveUp').onclick=()=>octaveShift++;
+window.addEventListener('resize',resize);
+</script>
+</body>
+</html>
